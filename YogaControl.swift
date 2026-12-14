@@ -4,7 +4,73 @@ import IOKit.ps
 import ObjectiveC
 import ServiceManagement
 
-let perfNames = ["Q": "安静", "B": "均衡", "P": "性能"]
+let perfNames = ["Q": "省电", "B": "均衡", "P": "性能"]
+
+enum AMDCPPC {
+    struct Status {
+        let epp: Int
+        let maxPerf: Int
+        let nominal: Int
+        let highest: Int
+    }
+
+    private static func service() -> io_service_t {
+        IOServiceGetMatchingService(kIOMainPortDefault, IOServiceNameMatching("AMDRyzenCPUPowerManagement"))
+    }
+
+    /// Only returns non-nil when AMDRyzenCPUPowerManagement has CPPC2 active.
+    /// Original 0.7.2 or non-CPPC builds lack "CPPCActive" and degrade gracefully.
+    static func readStatus() -> Status? {
+        let s = service()
+        guard s != 0 else { return nil }
+        defer { IOObjectRelease(s) }
+        var unmanaged: Unmanaged<CFMutableDictionary>?
+        guard IORegistryEntryCreateCFProperties(s, &unmanaged, kCFAllocatorDefault, 0) == KERN_SUCCESS,
+              let props = unmanaged?.takeRetainedValue() as? [String: Any],
+              props["CPPCActive"] as? Bool == true else { return nil }
+        let epp = props["CPPCEPP"] as? Int ?? 0x80
+        let maxPerf = props["CPPCMaxPerf"] as? Int ?? 0
+        let nominal = props["CPPCNominalPerf"] as? Int ?? 0
+        let highest = props["CPPCHighestPerf"] as? Int ?? 0
+        return Status(epp: epp, maxPerf: maxPerf, nominal: nominal, highest: highest)
+    }
+
+    /// Universal CPPC2 mapping derived from each CPU's own CAP1 (nominal & highest):
+    /// - Q (省电): EPP 0xC0, capped at nominal (base clock, e.g. 5800H: 119 -> <3.2 GHz)
+    /// - B (均衡): EPP 0x40, capped at 1.125x nominal (linear CPPC scale below Fmax, e.g. 5800H: 134 -> <3.6 GHz)
+    /// - P (性能): EPP 0x00, uncapped (per-core highest)
+    static func profile(for mode: String, nominal: Int, highest: Int) -> (epp: UInt64, maxPerf: UInt64)? {
+        switch mode {
+        case "Q":
+            let cap = nominal > 0 ? UInt64(min(255, nominal)) : 0
+            return (0xC0, cap)
+        case "B":
+            if nominal > 0 {
+                let raw = Int((Double(nominal) * 1.125).rounded())
+                let clamped = highest > 0 ? min(highest, raw) : raw
+                return (0x40, UInt64(min(255, clamped)))
+            }
+            return (0x40, 0)
+        case "P":
+            return (0x00, 0)
+        default:
+            return nil
+        }
+    }
+
+    @discardableResult
+    static func apply(mode: String, nominal: Int, highest: Int) -> Bool {
+        guard let target = profile(for: mode, nominal: nominal, highest: highest) else { return false }
+        let s = service()
+        guard s != 0 else { return false }
+        defer { IOObjectRelease(s) }
+        var conn: io_connect_t = 0
+        guard IOServiceOpen(s, mach_task_self_, 0, &conn) == KERN_SUCCESS else { return false }
+        defer { IOServiceClose(conn) }
+        var inputs: [UInt64] = [target.epp, target.maxPerf, 0, 0]
+        return IOConnectCallScalarMethod(conn, 22, &inputs, UInt32(inputs.count), nil, nil) == KERN_SUCCESS
+    }
+}
 
 final class IdeaVPC: ObservableObject {
     @Published var available = false
@@ -21,6 +87,18 @@ final class IdeaVPC: ObservableObject {
     @Published var fnQEnabled = UserDefaults.standard.object(forKey: "FnQEnabled") as? Bool ?? true {
         didSet { UserDefaults.standard.set(fnQEnabled, forKey: "FnQEnabled") }
     }
+    @Published var cppcAvailable = false
+    @Published var cppcEpp = 0x80
+    @Published var cppcMaxPerf = 0
+    @Published var cppcNominal = 0
+    @Published var cppcHighest = 0
+    @Published var cppcSyncEnabled = UserDefaults.standard.object(forKey: "CPPCSyncEnabled") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(cppcSyncEnabled, forKey: "CPPCSyncEnabled")
+            if cppcSyncEnabled, !perfSelection.isEmpty { syncCPPC(for: perfSelection) }
+        }
+    }
+    private var cppcInitialSynced = false
 
     @Published var onAC = false
     @Published var charging = false
@@ -148,7 +226,68 @@ final class IdeaVPC: ObservableObject {
             cycleCount = b["Cycle count"] as? String ?? "—"
             mfgDate = b["Manufacture date"] as? String ?? "—"
         }
+        refreshCPPC()
     }
+
+    private func refreshCPPC() {
+        if let st = AMDCPPC.readStatus() {
+            cppcAvailable = true
+            cppcEpp = st.epp
+            cppcMaxPerf = st.maxPerf
+            cppcNominal = st.nominal
+            cppcHighest = st.highest
+            if !cppcInitialSynced && cppcSyncEnabled && !perfSelection.isEmpty {
+                cppcInitialSynced = true
+                syncCPPC(for: perfSelection)
+            }
+        } else {
+            cppcAvailable = false
+            cppcInitialSynced = false
+        }
+    }
+
+    private func syncCPPC(for code: String) {
+        guard cppcAvailable && cppcSyncEnabled else { return }
+        if AMDCPPC.apply(mode: code, nominal: cppcNominal, highest: cppcHighest) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { self.refreshCPPC() }
+        }
+    }
+
+    var cppcSummary: String {
+        let eppText: String
+        switch cppcEpp {
+        case 0x00..<0x40: eppText = "性能"
+        case 0x40..<0xB8: eppText = "均衡"
+        default:          eppText = "省电"
+        }
+
+        let capText: String
+        if cppcMaxPerf == 0 {
+            capText = "∞"
+        } else if cppcNominal > 0 {
+            let baseGHz = IdeaVPC.baseClockGHz
+            if baseGHz > 0 {
+                // AMD CPPC perf scale is linear with baseClock / nominal up to Fmax
+                let estGHz = baseGHz * Double(cppcMaxPerf) / Double(cppcNominal)
+                capText = String(format: "<%.1fGHz", estGHz)
+            } else {
+                let pct = Int((Double(cppcMaxPerf) / Double(cppcNominal) * 100.0).rounded())
+                capText = "<\(pct)%"
+            }
+        } else {
+            capText = "限频"
+        }
+        return "\(eppText) \(capText)"
+    }
+
+    private static let baseClockGHz: Double = {
+        var freq: UInt64 = 0
+        var size = MemoryLayout<UInt64>.size
+        if sysctlbyname("hw.cpufrequency", &freq, &size, nil, 0) == 0, freq > 0 {
+            return Double(freq) / 1_000_000_000.0
+        }
+        return 0
+    }()
 
     private func set(_ key: String, _ value: CFTypeRef) {
         let s = service()
@@ -159,7 +298,10 @@ final class IdeaVPC: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.refresh() }
     }
 
-    func setPerf(_ code: String) { set("DYTCMode", code as CFString) }
+    func setPerf(_ code: String) {
+        set("DYTCMode", code as CFString)
+        syncCPPC(for: code)
+    }
     func setBool(_ key: String, _ on: Bool) { set(key, on ? kCFBooleanTrue : kCFBooleanFalse) }
 
     var menuIcon: String { IdeaVPC.icon(for: perfSelection) }
@@ -195,13 +337,17 @@ struct ContentView: View {
 
             Section("性能模式") {
                 Picker("模式", selection: Binding(get: { vpc.perfSelection }, set: { vpc.setPerf($0) })) {
-                    Text("安静").tag("Q")
+                    Text("省电").tag("Q")
                     Text("均衡").tag("B")
                     Text("性能").tag("P")
                 }
                 .pickerStyle(.segmented)
                 LabeledContent("当前", value: "\(vpc.perfMode) / \(vpc.funcMode)")
                 Toggle("Fn+Q 循环切换性能模式", isOn: $vpc.fnQEnabled)
+                if vpc.cppcAvailable {
+                    Toggle("联动 CPU 智能调频", isOn: $vpc.cppcSyncEnabled)
+                    LabeledContent("调频策略", value: vpc.cppcSummary)
+                }
             }
 
             Section("电源") {
@@ -241,7 +387,7 @@ struct ContentView: View {
 
 @ViewBuilder var autoModeOptions: some View {
     Text("不自动切换").tag("")
-    Text("安静").tag("Q")
+    Text("省电").tag("Q")
     Text("均衡").tag("B")
     Text("性能").tag("P")
 }
@@ -323,12 +469,15 @@ struct MenuContent: View {
 
     var body: some View {
         Picker("性能模式", selection: Binding(get: { vpc.perfSelection }, set: { vpc.setPerf($0) })) {
-            Text("安静").tag("Q")
+            Text("省电").tag("Q")
             Text("均衡").tag("B")
             Text("性能").tag("P")
         }
         .pickerStyle(.inline)
         Toggle("Fn+Q 切换性能模式", isOn: $vpc.fnQEnabled)
+        if vpc.cppcAvailable {
+            Toggle("联动 CPU 调频（\(vpc.cppcSummary)）", isOn: $vpc.cppcSyncEnabled)
+        }
         Text("电源：\(vpc.powerStatus)")
 
         Divider()
