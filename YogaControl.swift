@@ -72,6 +72,66 @@ enum AMDCPPC {
     }
 }
 
+enum AMDGFXClk {
+    static let defaultMinQ = 400
+    static let defaultMinB = 800
+    static let defaultMinP = 1200
+    static let hardwareMin = 400
+
+    struct Status {
+        let supported: Bool
+        let minMHz: Int
+        let smuVersion: UInt32
+        let lastResult: UInt32
+    }
+
+    private static func service() -> io_service_t {
+        IOServiceGetMatchingService(kIOMainPortDefault, IOServiceNameMatching("AMDRyzenCPUPowerManagement"))
+    }
+
+    /// Reads the GPU's reported SysClkFreq (in 10 kHz units in IORegistry -> divide by 100 for MHz).
+    /// Falls back to 2000 MHz if unavailable.
+    static func readMaxMHz() -> Int {
+        let s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOAccelerator"))
+        guard s != 0 else { return 2000 }
+        defer { IOObjectRelease(s) }
+        var unmanaged: Unmanaged<CFMutableDictionary>?
+        guard IORegistryEntryCreateCFProperties(s, &unmanaged, kCFAllocatorDefault, 0) == KERN_SUCCESS,
+              let props = unmanaged?.takeRetainedValue() as? [String: Any],
+              let cfg = props["GPUConfigurationVariable"] as? [String: Any],
+              let sysClk = cfg["SysClkFreq"] as? Int, sysClk > 0 else { return 2000 }
+        let mhz = sysClk >= 10000 ? sysClk / 100 : sysClk
+        return max(hardwareMin, min(3500, mhz))
+    }
+
+    static func readStatus() -> Status? {
+        let s = service()
+        guard s != 0 else { return nil }
+        defer { IOObjectRelease(s) }
+        var unmanaged: Unmanaged<CFMutableDictionary>?
+        guard IORegistryEntryCreateCFProperties(s, &unmanaged, kCFAllocatorDefault, 0) == KERN_SUCCESS,
+              let props = unmanaged?.takeRetainedValue() as? [String: Any],
+              props["GFXClkSupported"] as? Bool == true else { return nil }
+        let minMHz = props["GFXClkMinMHz"] as? Int ?? hardwareMin
+        let smuVer = UInt32(props["GFXClkSmuVersion"] as? UInt64 ?? 0)
+        let lastRsp = UInt32(props["GFXClkLastResult"] as? UInt64 ?? 0)
+        return Status(supported: true, minMHz: minMHz, smuVersion: smuVer, lastResult: lastRsp)
+    }
+
+    @discardableResult
+    static func setMinMHz(_ mhz: Int) -> Bool {
+        let s = service()
+        guard s != 0 else { return false }
+        defer { IOObjectRelease(s) }
+        var conn: io_connect_t = 0
+        guard IOServiceOpen(s, mach_task_self_, 0, &conn) == KERN_SUCCESS else { return false }
+        defer { IOServiceClose(conn) }
+        let clamped = max(hardwareMin, min(2000, mhz))
+        var inputs: [UInt64] = [UInt64(clamped)]
+        return IOConnectCallScalarMethod(conn, 24, &inputs, UInt32(inputs.count), nil, nil) == KERN_SUCCESS
+    }
+}
+
 final class IdeaVPC: ObservableObject {
     @Published var available = false
     @Published var perfMode = "—"
@@ -99,6 +159,46 @@ final class IdeaVPC: ObservableObject {
         }
     }
     private var cppcInitialSynced = false
+
+    @Published var gpuClkAvailable = false
+    @Published var gpuClkMinMHz = AMDGFXClk.hardwareMin
+    @Published var gpuClkMaxMHz = AMDGFXClk.readMaxMHz()
+    @Published var gpuClkSyncEnabled = UserDefaults.standard.object(forKey: "GPUClkSyncEnabled") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(gpuClkSyncEnabled, forKey: "GPUClkSyncEnabled")
+            if gpuClkSyncEnabled, !perfSelection.isEmpty {
+                syncGPUClk(for: perfSelection)
+            } else if !gpuClkSyncEnabled, gpuClkAvailable {
+                _ = AMDGFXClk.setMinMHz(AMDGFXClk.hardwareMin)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { self.refreshGPUClk() }
+            }
+        }
+    }
+    @Published var gpuMinQ = UserDefaults.standard.object(forKey: "GPUMinQ") as? Int ?? AMDGFXClk.defaultMinQ {
+        didSet {
+            let clamped = max(AMDGFXClk.hardwareMin, min(gpuClkMaxMHz, gpuMinQ))
+            if clamped != gpuMinQ { gpuMinQ = clamped; return }
+            UserDefaults.standard.set(gpuMinQ, forKey: "GPUMinQ")
+            if gpuClkSyncEnabled && perfSelection == "Q" { syncGPUClk(for: "Q") }
+        }
+    }
+    @Published var gpuMinB = UserDefaults.standard.object(forKey: "GPUMinB") as? Int ?? AMDGFXClk.defaultMinB {
+        didSet {
+            let clamped = max(AMDGFXClk.hardwareMin, min(gpuClkMaxMHz, gpuMinB))
+            if clamped != gpuMinB { gpuMinB = clamped; return }
+            UserDefaults.standard.set(gpuMinB, forKey: "GPUMinB")
+            if gpuClkSyncEnabled && perfSelection == "B" { syncGPUClk(for: "B") }
+        }
+    }
+    @Published var gpuMinP = UserDefaults.standard.object(forKey: "GPUMinP") as? Int ?? AMDGFXClk.defaultMinP {
+        didSet {
+            let clamped = max(AMDGFXClk.hardwareMin, min(gpuClkMaxMHz, gpuMinP))
+            if clamped != gpuMinP { gpuMinP = clamped; return }
+            UserDefaults.standard.set(gpuMinP, forKey: "GPUMinP")
+            if gpuClkSyncEnabled && perfSelection == "P" { syncGPUClk(for: "P") }
+        }
+    }
+    private var gpuClkInitialSynced = false
 
     @Published var onAC = false
     @Published var charging = false
@@ -227,6 +327,49 @@ final class IdeaVPC: ObservableObject {
             mfgDate = b["Manufacture date"] as? String ?? "—"
         }
         refreshCPPC()
+        refreshGPUClk()
+    }
+
+    private func refreshGPUClk() {
+        if let st = AMDGFXClk.readStatus() {
+            gpuClkAvailable = st.supported
+            gpuClkMinMHz = st.minMHz
+            if st.supported && !gpuClkInitialSynced && gpuClkSyncEnabled && !perfSelection.isEmpty {
+                gpuClkInitialSynced = syncGPUClk(for: perfSelection)
+            }
+        } else {
+            gpuClkAvailable = false
+            gpuClkInitialSynced = false
+        }
+    }
+
+    func targetGPUMin(for code: String) -> Int {
+        switch code {
+        case "Q": return gpuMinQ
+        case "B": return gpuMinB
+        case "P": return gpuMinP
+        default:  return AMDGFXClk.hardwareMin
+        }
+    }
+
+    @discardableResult
+    private func syncGPUClk(for code: String) -> Bool {
+        guard gpuClkAvailable && gpuClkSyncEnabled else { return false }
+        let ok = AMDGFXClk.setMinMHz(targetGPUMin(for: code))
+        if ok {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { self.refreshGPUClk() }
+        }
+        return ok
+    }
+
+    func resetGPUDefaults() {
+        gpuMinQ = AMDGFXClk.defaultMinQ
+        gpuMinB = AMDGFXClk.defaultMinB
+        gpuMinP = AMDGFXClk.defaultMinP
+    }
+
+    var gpuClkSummary: String {
+        "\(gpuClkMinMHz)–\(gpuClkMaxMHz) MHz"
     }
 
     private func refreshCPPC() {
@@ -301,6 +444,7 @@ final class IdeaVPC: ObservableObject {
     func setPerf(_ code: String) {
         set("DYTCMode", code as CFString)
         syncCPPC(for: code)
+        syncGPUClk(for: code)
     }
     func setBool(_ key: String, _ on: Bool) { set(key, on ? kCFBooleanTrue : kCFBooleanFalse) }
 
@@ -329,59 +473,121 @@ struct ContentView: View {
     @ObservedObject var vpc: IdeaVPC
 
     var body: some View {
-        Form {
+        VStack(alignment: .leading, spacing: 12) {
             if !vpc.available {
                 Text("未检测到 YogaSMC 驱动（IdeaVPC）。请确认 config.plist 中 YogaSMC.kext 已启用。")
                     .foregroundStyle(.red)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 12)
             }
 
-            Section("性能模式") {
-                Picker("模式", selection: Binding(get: { vpc.perfSelection }, set: { vpc.setPerf($0) })) {
-                    Text("省电").tag("Q")
-                    Text("均衡").tag("B")
-                    Text("性能").tag("P")
+            HStack(alignment: .top, spacing: 16) {
+                // 左列：性能模式 + 电源 + 电池与接口
+                Form {
+                    Section("性能模式") {
+                        Picker("模式", selection: Binding(get: { vpc.perfSelection }, set: { vpc.setPerf($0) })) {
+                            Text("省电").tag("Q")
+                            Text("均衡").tag("B")
+                            Text("性能").tag("P")
+                        }
+                        .pickerStyle(.segmented)
+                        LabeledContent("当前", value: "\(vpc.perfMode) / \(vpc.funcMode)")
+                        Toggle("Fn+Q 循环切换性能模式", isOn: $vpc.fnQEnabled)
+                        if vpc.cppcAvailable {
+                            Toggle("联动 CPU 智能调频", isOn: $vpc.cppcSyncEnabled)
+                            LabeledContent("CPU 策略", value: vpc.cppcSummary)
+                        }
+                    }
+
+                    Section("电源") {
+                        LabeledContent("当前电源", value: vpc.powerStatus)
+                        Picker("接通电源时", selection: $vpc.acMode) { autoModeOptions }
+                        Picker("使用电池时", selection: $vpc.batteryMode) { autoModeOptions }
+                        Text("插拔电源时自动切换；启动软件时按当前电源切换一次。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+
+                    Section("电池与接口") {
+                        Toggle("电池养护模式（充电上限约 60%）", isOn: Binding(get: { vpc.conservation }, set: { vpc.setBool("ConservationMode", $0) }))
+                        Toggle("关机时 USB 供电", isOn: Binding(get: { vpc.alwaysOnUSB }, set: { vpc.setBool("AlwaysOnUSBMode", $0) }))
+                    }
                 }
-                .pickerStyle(.segmented)
-                LabeledContent("当前", value: "\(vpc.perfMode) / \(vpc.funcMode)")
-                Toggle("Fn+Q 循环切换性能模式", isOn: $vpc.fnQEnabled)
-                if vpc.cppcAvailable {
-                    Toggle("联动 CPU 智能调频", isOn: $vpc.cppcSyncEnabled)
-                    LabeledContent("调频策略", value: vpc.cppcSummary)
+                .formStyle(.grouped)
+                .frame(width: 350)
+
+                // 右列：GPU 频率联动与微调 + 键盘 + 信息
+                Form {
+                    Section("GPU 频率联动") {
+                        Toggle("同步 GPU 最低频率", isOn: $vpc.gpuClkSyncEnabled)
+                            .disabled(!vpc.gpuClkAvailable)
+                        if vpc.gpuClkAvailable {
+                            LabeledContent("当前范围", value: vpc.gpuClkSummary)
+                        } else {
+                            Text("未检测到支持接口（需新版 AMDRyzenCPUPowerManagement，Renoir / Cezanne）。")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        gpuTierRow(label: "省电下限", value: $vpc.gpuMinQ, maxMHz: vpc.gpuClkMaxMHz, enabled: vpc.gpuClkSyncEnabled)
+                        gpuTierRow(label: "均衡下限", value: $vpc.gpuMinB, maxMHz: vpc.gpuClkMaxMHz, enabled: vpc.gpuClkSyncEnabled)
+                        gpuTierRow(label: "性能下限", value: $vpc.gpuMinP, maxMHz: vpc.gpuClkMaxMHz, enabled: vpc.gpuClkSyncEnabled)
+                        HStack {
+                            Text("上限保持 \(vpc.gpuClkMaxMHz) MHz，调整后立即保存。")
+                                .font(.caption).foregroundStyle(.secondary)
+                            Spacer()
+                            Button("恢复默认") { vpc.resetGPUDefaults() }
+                                .controlSize(.small)
+                        }
+                    }
+
+                    Section("键盘") {
+                        Toggle("Fn 锁", isOn: Binding(get: { vpc.fnLock }, set: { vpc.setBool("FnlockMode", $0) }))
+                        Text("键盘背光用 Fn+空格 切换。").font(.caption).foregroundStyle(.secondary)
+                    }
+
+                    Section("信息") {
+                        LabeledContent("电池循环次数", value: vpc.cycleCount)
+                        LabeledContent("电池生产日期", value: vpc.mfgDate)
+                        LabeledContent("DYTC 版本", value: vpc.dytcRevision)
+                        LabeledContent("YogaSMC", value: vpc.version)
+                    }
                 }
+                .formStyle(.grouped)
+                .frame(width: 360)
             }
-
-            Section("电源") {
-                LabeledContent("当前电源", value: vpc.powerStatus)
-                Picker("接通电源时", selection: $vpc.acMode) { autoModeOptions }
-                Picker("使用电池时", selection: $vpc.batteryMode) { autoModeOptions }
-                Text("插拔电源时自动切换；启动软件时按当前电源切换一次。")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-
-            Section("电池与接口") {
-                Toggle("电池养护模式（充电上限约 60%）", isOn: Binding(get: { vpc.conservation }, set: { vpc.setBool("ConservationMode", $0) }))
-                Toggle("关机时 USB 供电", isOn: Binding(get: { vpc.alwaysOnUSB }, set: { vpc.setBool("AlwaysOnUSBMode", $0) }))
-            }
-
-            Section("键盘") {
-                Toggle("Fn 锁", isOn: Binding(get: { vpc.fnLock }, set: { vpc.setBool("FnlockMode", $0) }))
-                Text("键盘背光用 Fn+空格 切换。").font(.caption).foregroundStyle(.secondary)
-            }
-
-            Section("信息") {
-                LabeledContent("电池循环次数", value: vpc.cycleCount)
-                LabeledContent("电池生产日期", value: vpc.mfgDate)
-                LabeledContent("DYTC 版本", value: vpc.dytcRevision)
-                LabeledContent("YogaSMC", value: vpc.version)
-            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
 
             if !vpc.lastError.isEmpty {
-                Text(vpc.lastError).foregroundStyle(.red)
+                Text(vpc.lastError)
+                    .foregroundStyle(.red)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 10)
             }
         }
-        .formStyle(.grouped)
-        .frame(width: 420)
-        .fixedSize(horizontal: false, vertical: true)
+        .frame(width: 742)
+        .fixedSize(horizontal: true, vertical: true)
+    }
+
+    @ViewBuilder
+    private func gpuTierRow(label: String, value: Binding<Int>, maxMHz: Int, enabled: Bool) -> some View {
+        HStack(spacing: 8) {
+            Text(label)
+                .frame(width: 56, alignment: .leading)
+            Slider(
+                value: Binding(
+                    get: { Double(value.wrappedValue) },
+                    set: { value.wrappedValue = Int(($0 / 50.0).rounded()) * 50 }
+                ),
+                in: Double(AMDGFXClk.hardwareMin)...Double(max(AMDGFXClk.hardwareMin + 50, maxMHz)),
+                step: 50
+            )
+            Text("\(value.wrappedValue)")
+                .monospacedDigit()
+                .frame(width: 40, alignment: .trailing)
+            Text("MHz")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .disabled(!enabled)
     }
 }
 
@@ -477,6 +683,9 @@ struct MenuContent: View {
         Toggle("Fn+Q 切换性能模式", isOn: $vpc.fnQEnabled)
         if vpc.cppcAvailable {
             Toggle("联动 CPU 调频（\(vpc.cppcSummary)）", isOn: $vpc.cppcSyncEnabled)
+        }
+        if vpc.gpuClkAvailable {
+            Toggle("联动 GPU 频率（\(vpc.gpuClkSummary)）", isOn: $vpc.gpuClkSyncEnabled)
         }
         Text("电源：\(vpc.powerStatus)")
 
