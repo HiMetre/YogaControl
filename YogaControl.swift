@@ -1,4 +1,5 @@
 import SwiftUI
+import CoreGraphics
 import IOKit
 import IOKit.ps
 import ObjectiveC
@@ -152,6 +153,90 @@ enum AMDGFXClk {
     }
 }
 
+enum InternalRefresh {
+    struct Status {
+        let displayID: CGDirectDisplayID
+        let currentHz: Int
+        let highHz: Int
+    }
+
+    private static func builtinDisplayID() -> CGDirectDisplayID? {
+        var ids = [CGDirectDisplayID](repeating: 0, count: 8)
+        var count: UInt32 = 0
+        guard CGGetActiveDisplayList(UInt32(ids.count), &ids, &count) == .success else { return nil }
+        for i in 0..<Int(count) where CGDisplayIsBuiltin(ids[i]) != 0 {
+            return ids[i]
+        }
+        return nil
+    }
+
+    private static func matchingModes(for id: CGDirectDisplayID) -> (current: CGDisplayMode, low60: CGDisplayMode, high: CGDisplayMode)? {
+        guard let cur = CGDisplayCopyDisplayMode(id) else { return nil }
+        let opts = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue] as CFDictionary
+        guard let all = CGDisplayCopyAllDisplayModes(id, opts) as? [CGDisplayMode] else { return nil }
+
+        let sameRes = all.filter {
+            $0.width == cur.width &&
+            $0.height == cur.height &&
+            $0.pixelWidth == cur.pixelWidth &&
+            $0.pixelHeight == cur.pixelHeight &&
+            $0.isUsableForDesktopGUI()
+        }
+
+        let lowCandidates = sameRes.filter { (58.0...62.0).contains($0.refreshRate) }
+        let highCandidates = sameRes.filter { $0.refreshRate > 65.0 }
+        guard !lowCandidates.isEmpty, !highCandidates.isEmpty else { return nil }
+
+        let curIs10Bit = String(describing: cur).contains("RRRRRRRRRR")
+
+        func pickBest(_ list: [CGDisplayMode], preferHigherHz: Bool) -> CGDisplayMode? {
+            list.max { a, b in
+                let aDepthMatch = (String(describing: a).contains("RRRRRRRRRR") == curIs10Bit) ? 1 : 0
+                let bDepthMatch = (String(describing: b).contains("RRRRRRRRRR") == curIs10Bit) ? 1 : 0
+                if aDepthMatch != bDepthMatch { return aDepthMatch < bDepthMatch }
+                let aFlagMatch = (a.ioFlags == cur.ioFlags) ? 1 : 0
+                let bFlagMatch = (b.ioFlags == cur.ioFlags) ? 1 : 0
+                if aFlagMatch != bFlagMatch { return aFlagMatch < bFlagMatch }
+                if preferHigherHz && abs(a.refreshRate - b.refreshRate) > 0.5 {
+                    return a.refreshRate < b.refreshRate
+                }
+                return abs(a.refreshRate - 60.0) > abs(b.refreshRate - 60.0)
+            }
+        }
+
+        guard let low = pickBest(lowCandidates, preferHigherHz: false),
+              let high = pickBest(highCandidates, preferHigherHz: true) else { return nil }
+        return (cur, low, high)
+    }
+
+    /// Returns non-nil ONLY when the built-in panel exposes both a ~60 Hz mode and a >65 Hz high-refresh mode.
+    static func readStatus() -> Status? {
+        guard let id = builtinDisplayID(),
+              let modes = matchingModes(for: id) else { return nil }
+        let curHz = Int(modes.current.refreshRate.rounded())
+        let highHz = Int(modes.high.refreshRate.rounded())
+        guard curHz > 0, highHz > 65 else { return nil }
+        return Status(displayID: id, currentHz: curHz, highHz: highHz)
+    }
+
+    @discardableResult
+    static func apply(prefer60Hz: Bool) -> Bool {
+        guard let id = builtinDisplayID(),
+              let modes = matchingModes(for: id) else { return false }
+        let target = prefer60Hz ? modes.low60 : modes.high
+        if abs(modes.current.refreshRate - target.refreshRate) < 1.0 {
+            return true
+        }
+        var config: CGDisplayConfigRef?
+        guard CGBeginDisplayConfiguration(&config) == .success, let config else { return false }
+        guard CGConfigureDisplayWithDisplayMode(config, id, target, nil) == .success else {
+            CGCancelDisplayConfiguration(config)
+            return false
+        }
+        return CGCompleteDisplayConfiguration(config, .permanently) == .success
+    }
+}
+
 final class IdeaVPC: ObservableObject {
     @Published var available = false
     @Published var perfMode = "—"
@@ -204,6 +289,17 @@ final class IdeaVPC: ObservableObject {
         didSet { UserDefaults.standard.set(batteryMode, forKey: "BatteryMode"); if !onAC { applyPowerMode() } }
     }
 
+    @Published var refreshSwitchAvailable = false
+    @Published var currentRefreshHz = 0
+    @Published var highRefreshHz = 90
+    @Published var autoBattery60Hz = UserDefaults.standard.object(forKey: "AutoBattery60Hz") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(autoBattery60Hz, forKey: "AutoBattery60Hz")
+            if autoBattery60Hz { applyPowerRefresh() }
+        }
+    }
+    private var refreshInitialSynced = false
+
     private var timer: Timer?
     private var connect: io_connect_t = 0
     private var powerSource: CFRunLoopSource?
@@ -211,9 +307,9 @@ final class IdeaVPC: ObservableObject {
 
     init() {
         IdeaVPC.current = self
+        startPowerMonitor()
         refresh()
         timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.refresh() }
-        startPowerMonitor()
     }
 
     private func startPowerMonitor() {
@@ -240,7 +336,31 @@ final class IdeaVPC: ObservableObject {
         }
         let changed = ac != onAC
         onAC = ac
-        if initial || changed { applyPowerMode(showHUD: !initial) }
+        if initial || changed {
+            applyPowerMode(showHUD: !initial)
+            applyPowerRefresh(showHUD: !initial)
+        }
+    }
+
+    private func applyPowerRefresh(showHUD: Bool = false) {
+        guard refreshSwitchAvailable && autoBattery60Hz else { return }
+        let targetHz = onAC ? highRefreshHz : 60
+        let changed = abs(currentRefreshHz - targetHz) > 2
+        if InternalRefresh.apply(prefer60Hz: !onAC) {
+            if showHUD && changed {
+                ModeHUD.shared.show("内屏 \(targetHz) Hz", icon: "display")
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { self.refreshDisplayRate() }
+        }
+    }
+
+    func setRefreshRate(_ hz: Int) {
+        guard refreshSwitchAvailable else { return }
+        let targetHz = hz <= 62 ? 60 : highRefreshHz
+        if InternalRefresh.apply(prefer60Hz: hz <= 62) {
+            ModeHUD.shared.show("内屏 \(targetHz) Hz", icon: "display")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { self.refreshDisplayRate() }
+        }
     }
 
     private func applyPowerMode(showHUD: Bool = false) {
@@ -321,6 +441,23 @@ final class IdeaVPC: ObservableObject {
         }
         refreshCPPC()
         refreshGPUClk()
+        refreshDisplayRate()
+    }
+
+    private func refreshDisplayRate() {
+        if let st = InternalRefresh.readStatus() {
+            refreshSwitchAvailable = true
+            currentRefreshHz = st.currentHz
+            highRefreshHz = st.highHz
+            if !refreshInitialSynced {
+                refreshInitialSynced = true
+                if autoBattery60Hz { applyPowerRefresh() }
+            }
+        } else {
+            refreshSwitchAvailable = false
+            currentRefreshHz = 0
+            refreshInitialSynced = false
+        }
     }
 
     private func refreshGPUClk() {
@@ -513,6 +650,17 @@ struct ContentView: View {
                         LabeledContent("当前电源", value: vpc.powerStatus)
                         Picker("接通电源时", selection: $vpc.acMode) { autoModeOptions }
                         Picker("使用电池时", selection: $vpc.batteryMode) { autoModeOptions }
+                        if vpc.refreshSwitchAvailable {
+                            Picker("内屏刷新率", selection: Binding(
+                                get: { vpc.currentRefreshHz <= 62 ? 60 : vpc.highRefreshHz },
+                                set: { vpc.setRefreshRate($0) }
+                            )) {
+                                Text("60 Hz").tag(60)
+                                Text("\(vpc.highRefreshHz) Hz").tag(vpc.highRefreshHz)
+                            }
+                            .pickerStyle(.segmented)
+                            Toggle("使用电池时自动切 60 Hz", isOn: $vpc.autoBattery60Hz)
+                        }
                         Text("插拔电源时自动切换；启动时按当前电源切换一次。")
                             .font(.caption).foregroundStyle(.secondary)
                     }
@@ -639,6 +787,13 @@ struct MenuContent: View {
         Toggle("Fn+Q 切换性能模式", isOn: $vpc.fnQEnabled)
         if vpc.gpuClkAvailable {
             Toggle("联动 GPU 调频（\(vpc.gpuClkSummary)）", isOn: $vpc.gpuClkSyncEnabled)
+        }
+        if vpc.refreshSwitchAvailable {
+            Toggle("内屏高刷（当前 \(vpc.currentRefreshHz) Hz）", isOn: Binding(
+                get: { vpc.currentRefreshHz > 62 },
+                set: { vpc.setRefreshRate($0 ? vpc.highRefreshHz : 60) }
+            ))
+            Toggle("电池自动 60 Hz", isOn: $vpc.autoBattery60Hz)
         }
         Text("电源：\(vpc.powerStatus)")
 
