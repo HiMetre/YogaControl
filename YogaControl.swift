@@ -79,10 +79,8 @@ enum AMDGFXClk {
 
     struct Status {
         let supported: Bool
-        let autoEnabled: Bool
         let capMHz: Int
         let currentMHz: Int
-        let busyPct: Int
     }
 
     private static func service() -> io_service_t {
@@ -112,11 +110,23 @@ enum AMDGFXClk {
         guard IORegistryEntryCreateCFProperties(s, &unmanaged, kCFAllocatorDefault, 0) == KERN_SUCCESS,
               let props = unmanaged?.takeRetainedValue() as? [String: Any],
               props["GFXClkSupported"] as? Bool == true else { return nil }
-        let autoEn = props["GFXClkAutoEnabled"] as? Bool ?? true
-        let capMHz = props["GFXClkAutoMaxMHz"] as? Int ?? 2000
-        let curMHz = props["GFXClkCurrentMHz"] as? Int ?? 0
-        let busyPct = props["GFXClkBusyPct"] as? Int ?? 0
-        return Status(supported: true, autoEnabled: autoEn, capMHz: capMHz, currentMHz: curMHz, busyPct: busyPct)
+        var capMHz = (props["GFXClkMaxMHz"] as? Int) ?? (props["GFXClkAutoMaxMHz"] as? Int) ?? 2000
+        var curMHz = props["GFXClkCurrentMHz"] as? Int ?? 0
+        var conn: io_connect_t = 0
+        if IOServiceOpen(s, mach_task_self_, 0, &conn) == KERN_SUCCESS {
+            defer { IOServiceClose(conn) }
+            var buf = [UInt64](repeating: 0, count: 6)
+            var outSize = MemoryLayout<UInt64>.size * buf.count
+            let kr = buf.withUnsafeMutableBytes { ptr in
+                IOConnectCallStructMethod(conn, 25, nil, 0, ptr.baseAddress, &outSize)
+            }
+            if kr == KERN_SUCCESS && outSize >= MemoryLayout<UInt64>.size * 6 && buf[0] != 0 {
+                curMHz = Int(buf[2])
+                let maxVal = Int(buf[5] & 0xFFFF_FFFF)
+                if maxVal >= hardwareMin { capMHz = maxVal }
+            }
+        }
+        return Status(supported: true, capMHz: capMHz, currentMHz: curMHz)
     }
 
     static func targetCapMHz(for mode: String, hardwareMax: Int) -> Int {
@@ -127,7 +137,7 @@ enum AMDGFXClk {
         }
     }
 
-    /// Sets the GPU soft-max ceiling (SetSoftMaxGfxClk) while keeping kernel auto-boost active.
+    /// Sets the GPU soft-max ceiling (SetSoftMaxGfxClk); native hardware SMU DPM handles scaling.
     @discardableResult
     static func applyCapMHz(_ mhz: Int) -> Bool {
         let s = service()
@@ -137,7 +147,7 @@ enum AMDGFXClk {
         guard IOServiceOpen(s, mach_task_self_, 0, &conn) == KERN_SUCCESS else { return false }
         defer { IOServiceClose(conn) }
         let clamped = max(hardwareMin, min(2000, mhz))
-        var inputs: [UInt64] = [1, UInt64(clamped)]
+        var inputs: [UInt64] = [0, UInt64(clamped)]
         return IOConnectCallScalarMethod(conn, 25, &inputs, UInt32(inputs.count), nil, nil) == KERN_SUCCESS
     }
 }
@@ -169,7 +179,6 @@ final class IdeaVPC: ObservableObject {
     @Published var gpuClkMaxMHz = AMDGFXClk.readMaxMHz()
     @Published var gpuClkCapMHz = AMDGFXClk.readMaxMHz()
     @Published var gpuClkCurrentMHz = 0
-    @Published var gpuClkBusyPct = 0
     @Published var gpuClkSyncEnabled = UserDefaults.standard.object(forKey: "GPUClkSyncEnabled") as? Bool ?? true {
         didSet {
             UserDefaults.standard.set(gpuClkSyncEnabled, forKey: "GPUClkSyncEnabled")
@@ -319,7 +328,6 @@ final class IdeaVPC: ObservableObject {
             gpuClkAvailable = st.supported
             gpuClkCapMHz = st.capMHz
             gpuClkCurrentMHz = st.currentMHz
-            gpuClkBusyPct = st.busyPct
             if st.supported && !gpuClkInitialSynced && !perfSelection.isEmpty {
                 if gpuClkSyncEnabled {
                     gpuClkInitialSynced = syncGPUClk(for: perfSelection)
@@ -355,7 +363,7 @@ final class IdeaVPC: ObservableObject {
     }
 
     var gpuClkLiveSummary: String {
-        gpuClkCurrentMHz > 0 ? "\(gpuClkCurrentMHz) MHz · \(gpuClkBusyPct)%" : "—"
+        gpuClkCurrentMHz > 0 ? "\(gpuClkCurrentMHz) MHz" : "—"
     }
 
     private func refreshCPPC() {

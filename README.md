@@ -16,12 +16,12 @@
 
 - **性能模式**：省电 / 均衡 / 性能（联想 DYTC）。
 - **同步 AMD CPPC2**（可选，自动检测）：当系统加载了支持 CPPC2 的 [HiMetre/SMCAMDProcessor](https://github.com/HiMetre/SMCAMDProcessor)（启动参数含 `-amdcppc`）时自动联动，未加载 CPPC2 驱动或使用原版 `AMDRyzenCPUPowerManagement 0.7.2` 时自动隐藏且无任何副作用。
-- **同步核显频率上限（GFXCLK）**（可选，自动检测）：当驱动支持 SMU v12.0 GFXCLK 控频时自动出现，默认开启，可单独关闭。开启后随性能模式动态调整核显软上限（省电 `< 1000 MHz`、均衡 `< 1400 MHz`、性能不限频 `∞`），同时保持内核自动提频生效；关闭联动时恢复不限频。
+- **同步核显频率上限（GFXCLK）**（可选，自动检测）：当驱动支持 SMU v12.0 GFXCLK 控频时自动出现，默认开启，可单独关闭。开启后随性能模式动态调整核显软上限（省电 `< 1000 MHz`、均衡 `< 1400 MHz`、性能不限频 `∞`），动态升降频完全交给硬件原生 SMU DPM（零内核后台轮询）；关闭联动时恢复不限频。
 - **Fn+Q 切换性能模式**：默认打开，可关闭。设置记在 `UserDefaults` 的 `FnQEnabled`。
 - **电池养护模式**：充电上限约 60%。
 - **关机时 USB 供电**。
 - **Fn 锁**。
-- **打开面板…**：采用横向双栏布局，包含与菜单相同的设置，另显示当前电源、电池循环次数、电池生产日期、DYTC 版本、YogaSMC 版本、当前 CPPC2 策略（例如 `省电 <3.2GHz` / `均衡 <3.6GHz` / `性能 ∞`）以及核显频率上限与实时频率/占用（例如 `1000 MHz · 28%`）。
+- **打开面板…**：采用横向双栏布局，包含与菜单相同的设置，另显示当前电源、电池循环次数、电池生产日期、DYTC 版本、YogaSMC 版本、当前 CPPC2 策略（例如 `省电 <3.2GHz` / `均衡 <3.6GHz` / `性能 ∞`）以及核显频率上限与按需读取的实时频率（例如 `1000 MHz`）。
 - **登录时启动**。
 
 **按电源自动切换。** 面板「电源」显示当前是否接通电源、是否在充电，以及电量百分比。可分别设置「接通电源时」和「使用电池时」的性能模式，或选「不自动切换」。程序启动时按当前电源切换一次；之后只在插上或拔掉电源时切换，不按电量做定时检查。用 Fn+Q 或菜单改过的模式会保持到下次插拔。
@@ -73,7 +73,7 @@ open /Applications/YogaControl.app
 
 读取时，当前模式来自 `DYTC` 字典的 `PerfMode`（`Quiet` / `Balance` / `Performance`）和 `FuncMode`，版本来自 `Revision`。电池循环次数和生产日期来自 `Battery 0`。驱动版本来自 `VersionInfo`。
 
-**可选 AMD CPPC2 与核显 GFXCLK 接口：** 启动及轮询时检查 `AMDRyzenCPUPowerManagement` 的 `CPPCActive` 与 `GFXClkSupported` 属性（仅当驱动支持时启用对应联动）。CPPC2 读取 `CPPCEPP`、`CPPCMaxPerf`、`CPPCNominalPerf`、`CPPCHighestPerf`，并结合 `sysctlbyname("hw.cpufrequency")` 计算线性预估频率上限（`基频 × maxPerf / nominal`），切换模式时通过 UserClient selector `22` 下发 `[epp, maxPerf, minPerf, desPerf]`；核显频率读取 `GFXClkAutoEnabled`、`GFXClkAutoMaxMHz`、`GFXClkCurrentMHz`、`GFXClkBusyPct`，切换模式时通过 UserClient selector `25` 下发 `[1, capMHz]` 设置软上限并保持内核自动提频开启，均无需 root。
+**可选 AMD CPPC2 与核显 GFXCLK 接口：** 启动及轮询时检查 `AMDRyzenCPUPowerManagement` 的 `CPPCActive` 与 `GFXClkSupported` 属性（仅当驱动支持时启用对应联动）。CPPC2 读取 `CPPCEPP`、`CPPCMaxPerf`、`CPPCNominalPerf`、`CPPCHighestPerf`，并结合 `sysctlbyname("hw.cpufrequency")` 计算线性预估频率上限（`基频 × maxPerf / nominal`），切换模式时通过 UserClient selector `22` 下发 `[epp, maxPerf, minPerf, desPerf]`；核显频率通过 UserClient selector `25` 按需读取实时频率与当前上限，切换模式时下发 `[0, capMHz]` 设置 `SetSoftMaxGfxClk` 软上限（原生硬件 SMU DPM 负责实时升降频，零内核后台轮询），均无需 root。
 
 ## 5. 没有包含的功能
 
